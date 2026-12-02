@@ -765,7 +765,7 @@ function NuevoSocioModal({ socios, cuotaConfig, onClose, notify, onChanged }) {
 }
 
 /* ---------- ADMIN: Detalle de socio ---------- */
-function SocioDetail({ socio, socios, pagosEliminados = [], onBack, notify, onChanged }) {
+function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], onBack, notify, onChanged }) {
   const [pagoAEliminar, setPagoAEliminar] = useState(null);
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState({ dni: socio.dni, whatsapp: socio.whatsapp, domicilio: socio.domicilio, tipo: socio.tipo, cuota: socio.cuota, fechaAlta: socio.fechaAlta, eximido: socio.eximido });
@@ -780,6 +780,11 @@ function SocioDetail({ socio, socios, pagosEliminados = [], onBack, notify, onCh
   const titular = integrantes.find((i) => i.esTitular);
   const pasandoAGrupal = form.tipo === "Grupal" && socio.tipo !== "Grupal";
   const gruposConLugar = listaDeGrupos(socios).filter((g) => g.integrantes < 4);
+  const grupoDestino = pasandoAGrupal && modoGrupo === "existente" ? gruposConLugar.find((x) => x.grupoId === grupoElegido) : null;
+  const cambiarTipo = (tipo) => {
+    const valorDelTipo = Number(cuotaConfig[tipo]);
+    setForm({ ...form, tipo, cuota: tipo === socio.tipo ? socio.cuota : (valorDelTipo > 0 ? valorDelTipo : form.cuota) });
+  };
 
   const guardar = async () => {
     const cambios = [];
@@ -906,7 +911,7 @@ function SocioDetail({ socio, socios, pagosEliminados = [], onBack, notify, onCh
           <InfoRow label="Domicilio" value={editing ? <input style={inputStyle} value={form.domicilio} onChange={(e) => setForm({ ...form, domicilio: e.target.value })} /> : socio.domicilio} />
           <InfoRow label="Fecha de alta" value={editing ? <input type="date" style={inputStyle} value={form.fechaAlta} onChange={(e) => setForm({ ...form, fechaAlta: e.target.value })} /> : formatFechaISO(socio.fechaAlta)} />
           <InfoRow label="Tipo de socio" value={editing ? (
-            <select style={inputStyle} value={form.tipo} onChange={(e) => setForm({ ...form, tipo: e.target.value })}><option>Individual</option><option>Grupal</option><option>Adherente</option></select>
+            <select style={inputStyle} value={form.tipo} onChange={(e) => cambiarTipo(e.target.value)}><option>Individual</option><option>Grupal</option><option>Adherente</option></select>
           ) : <TipoBadge tipo={socio.tipo} />} />
           {editing && pasandoAGrupal && (
             <div style={{ background: COLORS.bg, borderRadius: 10, padding: 12, margin: "8px 0" }}>
@@ -930,7 +935,7 @@ function SocioDetail({ socio, socios, pagosEliminados = [], onBack, notify, onCh
               )}
             </div>
           )}
-          <InfoRow label="Cuota" value={editing ? <input type="number" style={inputStyle} value={form.cuota} onChange={(e) => setForm({ ...form, cuota: e.target.value })} disabled={pasandoAGrupal} /> : formatMoney(socio.cuota)} last={!editing} />
+          <InfoRow label="Cuota" value={editing ? <input type="number" style={inputStyle} value={grupoDestino ? grupoDestino.cuota : form.cuota} onChange={(e) => setForm({ ...form, cuota: e.target.value })} disabled={pasandoAGrupal && modoGrupo === "existente"} /> : formatMoney(socio.cuota)} last={!editing} />
           {editing && (
             <div style={{ paddingTop: 10 }}>
               <label className="flex items-center gap-2" style={{ fontSize: 13, fontWeight: 600 }}>
@@ -1056,7 +1061,7 @@ function AdminSocios({ socios, cuotaConfig, pagosEliminados, notify, onChanged }
   const [tipoFiltro, setTipoFiltro] = useState("Todos");
 
   const selected = socios.find((s) => s.id === selectedId);
-  if (selected) return <SocioDetail socio={selected} socios={socios} pagosEliminados={pagosEliminados} onBack={() => setSelectedId(null)} notify={notify} onChanged={onChanged} />;
+  if (selected) return <SocioDetail socio={selected} socios={socios} cuotaConfig={cuotaConfig} pagosEliminados={pagosEliminados} onBack={() => setSelectedId(null)} notify={notify} onChanged={onChanged} />;
 
   const base = socios.filter((s) => (showInactivos ? s.estado === "Inactivo" : s.estado === "Activo"));
   const filtrados = base.filter((s) => {

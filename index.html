@@ -121,7 +121,7 @@ function mapSocioRow(row) {
     grupoId: row.grupo_id, esTitular: row.es_titular, grupoNombre: row.grupo_nombre,
     fechaAlta: row.fecha_alta, cuota: Number(row.cuota), estado: row.estado,
     foto: row.foto_url, eximido: !!row.eximido, createdAt: row.created_at,
-    historialTipo: [], historialCambios: [], pagos: [],
+    historialTipo: [], historialCambios: [], pagos: [], anuladas: [],
   };
 }
 
@@ -133,9 +133,18 @@ function pagosEfectivos(socio, socios) {
   }
   return socio.pagos;
 }
+// Meses que el club anuló (no se cobran). En un grupo familiar valen los del titular, igual que los pagos.
+function anuladasEfectivas(socio, socios) {
+  if (socio.tipo === "Grupal" && !socio.esTitular) {
+    const titular = socios.find((s) => s.grupoId === socio.grupoId && s.esTitular);
+    return (titular ? titular.anuladas : socio.anuladas) || [];
+  }
+  return socio.anuladas || [];
+}
 function mesesDisponiblesParaPago(socio, socios, info, mesExtra) {
   const pagos = pagosEfectivos(socio, socios);
-  const yaPagado = (m) => pagos.some((p) => p.mes === m.mes && p.anio === m.anio);
+  const anuladas = anuladasEfectivas(socio, socios);
+  const yaPagado = (m) => pagos.some((p) => p.mes === m.mes && p.anio === m.anio) || anuladas.some((p) => p.mes === m.mes && p.anio === m.anio);
   const lista = [...info.mesesLista];
   const candidatos = [{ mes: CURRENT_MONTH, anio: CURRENT_YEAR }];
   if (mesExtra) candidatos.push(mesExtra);
@@ -148,7 +157,8 @@ function mesesDisponiblesParaPago(socio, socios, info, mesExtra) {
 // para poder adelantar cuotas desde el registro de pago del administrador.
 function mesesParaAdelantar(socio, socios, cantidad) {
   const pagos = pagosEfectivos(socio, socios);
-  const yaPagado = (m) => pagos.some((p) => p.mes === m.mes && p.anio === m.anio);
+  const anuladas = anuladasEfectivas(socio, socios);
+  const yaPagado = (m) => pagos.some((p) => p.mes === m.mes && p.anio === m.anio) || anuladas.some((p) => p.mes === m.mes && p.anio === m.anio);
   const lista = [];
   for (let i = 1; i <= (cantidad || 12); i++) {
     const m = shiftMonth(CURRENT_MONTH, CURRENT_YEAR, i);
@@ -168,7 +178,8 @@ function listaDeGrupos(socios) {
 function estadoCuota(socio, socios) {
   if (socio.eximido) return { estado: "Eximido", meses: 0, mesesLista: [], color: COLORS.exento, bg: COLORS.exentoLight };
   const pagos = pagosEfectivos(socio, socios);
-  const set = new Set(pagos.map((p) => `${p.anio}-${p.mes}`));
+  // Un mes anulado por el club cuenta como cubierto: no se reclama.
+  const set = new Set([...pagos, ...anuladasEfectivas(socio, socios)].map((p) => `${p.anio}-${p.mes}`));
   const pagado = (mes, anio) => set.has(`${anio}-${mes}`);
   // Se usa la fecha real de carga en el sistema (no la fecha de alta, que es editable
   // y puede ser histórica) para no generar deuda retroactiva por meses previos a la carga.
@@ -200,7 +211,7 @@ function formatMesesLista(lista) {
 // sigue de largo hacia meses futuros (pago por adelantado).
 function proximosMesesAPagar(socio, socios, cantidad) {
   const pagos = pagosEfectivos(socio, socios);
-  const pagadoSet = new Set(pagos.map((p) => `${p.anio}-${p.mes}`));
+  const pagadoSet = new Set([...pagos, ...anuladasEfectivas(socio, socios)].map((p) => `${p.anio}-${p.mes}`));
   const pagado = (mes, anio) => pagadoSet.has(`${anio}-${mes}`);
   const alta = new Date(socio.createdAt || socio.fechaAlta);
   let cursor = { mes: alta.getMonth() + 1, anio: alta.getFullYear() };
@@ -436,6 +447,56 @@ function FilaPagoEliminado({ e, nombre, ultima }) {
       <div style={{ fontSize: 11.5, color: COLORS.textMuted }}>Eliminado el {formatFechaHora(e.en)}{e.por ? ` por ${e.por}` : ""}</div>
       {e.motivo && <div style={{ fontSize: 12, marginTop: 2 }}>Motivo: {e.motivo}</div>}
     </div>
+  );
+}
+
+// Anular meses adeudados (solo administradores). Queda un registro que los socios no ven.
+function AnularMesesModal({ nombre, socioId, mesesLista, notify, onClose, onDone }) {
+  const [elegidos, setElegidos] = useState([]);
+  const [motivo, setMotivo] = useState("");
+  const [enviando, setEnviando] = useState(false);
+  const clave = (m) => `${m.anio}-${m.mes}`;
+  const alternar = (m) => setElegidos((x) => (x.includes(clave(m)) ? x.filter((k) => k !== clave(m)) : [...x, clave(m)]));
+
+  const confirmar = async () => {
+    if (elegidos.length === 0) { notify("Elegí al menos un mes."); return; }
+    if (!motivo.trim()) { notify("Escribí el motivo para dejar el registro."); return; }
+    setEnviando(true);
+    const meses = mesesLista.filter((m) => elegidos.includes(clave(m))).map((m) => ({ mes: m.mes, anio: m.anio }));
+    const { data, error } = await supabase.rpc("anular_cuotas", { p_socio_id: socioId, p_meses: meses, p_motivo: motivo.trim() });
+    setEnviando(false);
+    if (error) { notify("Error: " + error.message); return; }
+    if (data && data.ok === false) { notify(data.error || "No se pudo anular."); return; }
+    notify(meses.length === 1 ? "Mes anulado. Quedó registrado." : `${meses.length} meses anulados. Quedó registrado.`);
+    await onDone();
+    onClose();
+  };
+
+  return (
+    <Modal title="Anular meses adeudados" onClose={onClose}>
+      <div className="flex flex-col gap-3">
+        <div style={{ fontSize: 13.5, fontWeight: 700 }}>{nombre}</div>
+        <div style={{ fontSize: 13, lineHeight: 1.45 }}>
+          Elegí los meses que el club decidió no cobrar. Dejan de figurar como adeudados. <b>No entra plata</b>: no se suman a Finanzas ni a los reportes de cobros.
+        </div>
+        <div style={{ border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: "6px 12px" }}>
+          {mesesLista.map((m) => (
+            <label key={clave(m)} className="flex items-center gap-2" style={{ fontSize: 14, padding: "7px 0" }}>
+              <input type="checkbox" checked={elegidos.includes(clave(m))} onChange={() => alternar(m)} />
+              <span>{cap(MESES[m.mes - 1])} {m.anio}</span>
+            </label>
+          ))}
+        </div>
+        <Field label="Motivo (obligatorio)">
+          <textarea value={motivo} onChange={(e) => setMotivo(e.target.value)} rows={2} placeholder="Ej: acuerdo con el club al reactivar el socio" style={{ ...inputStyle, resize: "none" }} />
+        </Field>
+        <div style={{ fontSize: 11.5, color: COLORS.textMuted }}>Queda guardado quién lo anuló y cuándo. Lo ven solo los administradores, y se puede deshacer desde la ficha del socio.</div>
+        <div className="flex gap-3" style={{ marginTop: 4 }}>
+          <button onClick={onClose} className="w-full" style={{ padding: "12px 0", borderRadius: 10, border: `1px solid ${COLORS.border}`, fontWeight: 600, background: "none" }}>Cancelar</button>
+          <button disabled={enviando} onClick={confirmar} className="w-full" style={{ padding: "12px 0", borderRadius: 10, background: COLORS.navy, color: "#fff", fontWeight: 700, border: "none", opacity: enviando ? 0.6 : 1 }}>{enviando ? "Anulando..." : "Anular"}</button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -765,8 +826,10 @@ function NuevoSocioModal({ socios, cuotaConfig, onClose, notify, onChanged }) {
 }
 
 /* ---------- ADMIN: Detalle de socio ---------- */
-function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], onBack, notify, onChanged }) {
+function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], anulaciones = [], anulacionesOk = false, onBack, notify, onChanged }) {
   const [pagoAEliminar, setPagoAEliminar] = useState(null);
+  const [showAnular, setShowAnular] = useState(false);
+  const [restaurando, setRestaurando] = useState(null);
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState({ dni: socio.dni, whatsapp: socio.whatsapp, domicilio: socio.domicilio, tipo: socio.tipo, cuota: socio.cuota, fechaAlta: socio.fechaAlta, eximido: socio.eximido });
   const [modoGrupo, setModoGrupo] = useState("nuevo");
@@ -835,6 +898,7 @@ function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], on
 
   const reactivar = async () => {
     await supabase.from("socios").update({ estado: "Activo" }).eq("id", socio.id);
+    await supabase.from("historial_cambios").insert({ socio_id: socio.id, fecha: hoyISO(), campo: "Estado", anterior: "Inactivo (baja)", nuevo: "Activo (reactivado)" });
     notify(`${socio.nombre} ${socio.apellido} fue reactivado.`);
     await onChanged();
     onBack();
@@ -874,6 +938,20 @@ function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], on
   const eliminadosDelSocio = pagosEliminados.filter((e) => e.socioId === duenoPagosId);
   const nombrePagos = socio.tipo === "Grupal" && socio.grupoNombre ? socio.grupoNombre : `${socio.nombre} ${socio.apellido}`;
 
+  // Anular meses: solo para socios que alguna vez fueron dados de baja (por ejemplo, los que se reactivan tras un acuerdo con el club).
+  const huboBaja = socio.historialCambios.some((c) => c.campo === "Estado" && String(c.nuevo || "").startsWith("Inactivo"));
+  const mesesAnulados = anuladasEfectivas(socio, socios).slice().sort((a, b) => (a.anio * 12 + a.mes) - (b.anio * 12 + b.mes));
+  const detalleAnulacion = (m) => anulaciones.find((a) => a.socioId === duenoPagosId && a.mes === m.mes && a.anio === m.anio && a.accion === "Anulada");
+  const puedeAnular = socio.estado === "Activo" && huboBaja && info.mesesLista.length > 0;
+  const restaurarMes = async (m) => {
+    const { data, error } = await supabase.rpc("restaurar_cuota", { p_socio_id: duenoPagosId, p_mes: m.mes, p_anio: m.anio, p_motivo: "" });
+    if (error) { notify("Error: " + error.message); return; }
+    if (data && data.ok === false) { notify(data.error || "No se pudo restaurar."); return; }
+    setRestaurando(null);
+    notify("Mes restaurado: vuelve a figurar como adeudado.");
+    await onChanged();
+  };
+
   return (
     <div style={{ paddingBottom: 24 }}>
       <TopHeader title={`${socio.nombre} ${socio.apellido}`} subtitle={`N° ${socio.id}`} onBack={onBack} />
@@ -881,6 +959,21 @@ function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], on
         <EstadoPill info={info} />
         {socio.estado === "Inactivo" && <span style={{ fontSize: 12, fontWeight: 700, color: COLORS.textMuted }}>DADO DE BAJA</span>}
       </div>
+
+      {puedeAnular && (
+        <div className="px-4" style={{ marginBottom: 12 }}>
+          <div style={{ background: COLORS.amberLight, borderRadius: 12, padding: 14 }}>
+            <div style={{ fontSize: 13, color: COLORS.text, lineHeight: 1.45 }}>
+              Este socio estuvo dado de baja y todavía figura debiendo <b>{formatMesesLista(info.mesesLista)}</b>. Si el club acordó no cobrar alguno de esos meses, podés anularlo.
+            </div>
+            {anulacionesOk ? (
+              <button onClick={() => setShowAnular(true)} style={{ marginTop: 10, width: "100%", background: COLORS.surface, color: COLORS.navy, fontWeight: 700, padding: "11px 0", borderRadius: 10, border: `1px solid ${COLORS.navy}` }}>Anular meses adeudados</button>
+            ) : (
+              <div style={{ marginTop: 8, fontSize: 12, color: COLORS.amber, fontWeight: 600 }}>Para poder anular meses falta ejecutar schema-supabase-parte8.sql en Supabase.</div>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="px-4">
         <div style={{ background: COLORS.surface, borderRadius: 12, padding: 16 }}>
@@ -1005,6 +1098,37 @@ function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], on
         </div>
       </div>
 
+      {mesesAnulados.length > 0 && (
+        <div className="px-4 mt-3">
+          <div style={{ fontFamily: DISPLAY_FONT, fontSize: 16, fontWeight: 700 }}>Meses anulados</div>
+          <div style={{ fontSize: 11.5, color: COLORS.textMuted, marginBottom: 6 }}>El club decidió no cobrarlos. Solo lo ven los administradores.</div>
+          <div style={{ background: COLORS.surface, borderRadius: 12, overflow: "hidden" }}>
+            {mesesAnulados.map((m, i) => {
+              const d = detalleAnulacion(m);
+              const key = `${m.anio}-${m.mes}`;
+              return (
+                <div key={key} className="px-4 py-3" style={{ borderBottom: i < mesesAnulados.length - 1 ? `1px solid ${COLORS.border}` : "none" }}>
+                  <div className="flex items-center justify-between" style={{ gap: 8 }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>{cap(MESES[m.mes - 1])} {m.anio}</div>
+                    {restaurando === key ? (
+                      <div className="flex items-center" style={{ gap: 6 }}>
+                        <span style={{ fontSize: 12, color: COLORS.red }}>¿Volver a cobrarlo?</span>
+                        <button onClick={() => restaurarMes(m)} style={{ background: COLORS.red, color: "#fff", border: "none", borderRadius: 8, padding: "5px 10px", fontSize: 12, fontWeight: 700 }}>Sí</button>
+                        <button onClick={() => setRestaurando(null)} style={{ background: COLORS.bg, border: "none", borderRadius: 8, padding: "5px 10px", fontSize: 12, fontWeight: 600 }}>No</button>
+                      </div>
+                    ) : (
+                      <button onClick={() => setRestaurando(key)} style={{ background: "none", border: "none", color: COLORS.navy, fontSize: 12, fontWeight: 700 }}>Restaurar</button>
+                    )}
+                  </div>
+                  {d && <div style={{ fontSize: 11.5, color: COLORS.textMuted }}>Anulado el {formatFechaHora(d.en)}{d.por ? ` por ${d.por}` : ""}</div>}
+                  {d && d.motivo && <div style={{ fontSize: 12, marginTop: 2 }}>Motivo: {d.motivo}</div>}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {eliminadosDelSocio.length > 0 && (
         <div className="px-4 mt-3">
           <div style={{ fontFamily: DISPLAY_FONT, fontSize: 16, fontWeight: 700 }}>Pagos eliminados</div>
@@ -1048,12 +1172,13 @@ function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], on
       )}
       {showPago && <RegistrarPagoModal mesesDisponibles={mesesDisponiblesParaPago(socio, socios, info)} mesesAdelanto={mesesParaAdelantar(socio, socios)} cuotaSugerida={socio.cuota} onClose={() => setShowPago(false)} onConfirm={registrarPago} />}
       {pagoAEliminar && <EliminarPagoModal pago={pagoAEliminar} nombre={nombrePagos} notify={notify} onClose={() => setPagoAEliminar(null)} onDone={onChanged} />}
+      {showAnular && <AnularMesesModal nombre={nombrePagos} socioId={duenoPagosId} mesesLista={info.mesesLista} notify={notify} onClose={() => setShowAnular(false)} onDone={onChanged} />}
     </div>
   );
 }
 
 /* ---------- ADMIN: Socios ---------- */
-function AdminSocios({ socios, cuotaConfig, pagosEliminados, notify, onChanged }) {
+function AdminSocios({ socios, cuotaConfig, pagosEliminados, anulaciones, anulacionesOk, notify, onChanged }) {
   const [selectedId, setSelectedId] = useState(null);
   const [showNew, setShowNew] = useState(false);
   const [showInactivos, setShowInactivos] = useState(false);
@@ -1061,7 +1186,7 @@ function AdminSocios({ socios, cuotaConfig, pagosEliminados, notify, onChanged }
   const [tipoFiltro, setTipoFiltro] = useState("Todos");
 
   const selected = socios.find((s) => s.id === selectedId);
-  if (selected) return <SocioDetail socio={selected} socios={socios} cuotaConfig={cuotaConfig} pagosEliminados={pagosEliminados} onBack={() => setSelectedId(null)} notify={notify} onChanged={onChanged} />;
+  if (selected) return <SocioDetail socio={selected} socios={socios} cuotaConfig={cuotaConfig} pagosEliminados={pagosEliminados} anulaciones={anulaciones} anulacionesOk={anulacionesOk} onBack={() => setSelectedId(null)} notify={notify} onChanged={onChanged} />;
 
   const base = socios.filter((s) => (showInactivos ? s.estado === "Inactivo" : s.estado === "Activo"));
   const filtrados = base.filter((s) => {
@@ -2649,7 +2774,7 @@ function AdminShell({ data, perfil, notify, onChanged, onExit }) {
     <div style={{ minHeight: "100vh", background: COLORS.bg, display: "flex", flexDirection: "column", fontFamily: BODY_FONT }}>
       <div style={{ flex: 1 }}>
         {tab === "inicio" && <AdminDashboard socios={data.socios} onOpenNotif={() => setShowNotif(true)} onCompose={() => setShowCompose(true)} onExit={onExit} onGoFinanzas={() => setTab("finanzas")} />}
-        {tab === "socios" && <AdminSocios socios={data.socios} cuotaConfig={data.cuotaConfig} pagosEliminados={data.pagosEliminados} notify={notify} onChanged={onChanged} />}
+        {tab === "socios" && <AdminSocios socios={data.socios} cuotaConfig={data.cuotaConfig} pagosEliminados={data.pagosEliminados} anulaciones={data.anulaciones} anulacionesOk={data.anulacionesOk} notify={notify} onChanged={onChanged} />}
         {tab === "pagos" && <AdminPagos socios={data.socios} pagosEliminados={data.pagosEliminados} notify={notify} onChanged={onChanged} />}
         {tab === "finanzas" && <Finanzas socios={data.socios} soyTesorero={!!perfil.es_tesorero} notify={notify} />}
         {tab === "config" && <AdminConfig cuotaConfig={data.cuotaConfig} socios={data.socios} adminUsers={data.adminUsers} soyTesorero={!!perfil.es_tesorero} notify={notify} onChanged={onChanged} />}
@@ -2978,6 +3103,8 @@ function App() {
   const [solicitudes, setSolicitudes] = useState([]);
   const [notificaciones, setNotificaciones] = useState([]);
   const [pagosEliminados, setPagosEliminados] = useState([]);
+  const [anulaciones, setAnulaciones] = useState([]);
+  const [anulacionesOk, setAnulacionesOk] = useState(false);
   const [toast, setToast] = useState("");
 
   const notify = (msg) => setToast(msg);
@@ -3015,7 +3142,7 @@ function App() {
   useEffect(() => { if (session) cargarPerfil(session); else { setPerfil(null); setDatosListos(false); } }, [session]);
 
   const recargarDatos = async () => {
-    const [sociosRes, pagosRes, tipoRes, cambiosRes, cuotaRes, adminsRes, solicRes, notifRes, elimRes] = await Promise.all([
+    const [sociosRes, pagosRes, tipoRes, cambiosRes, cuotaRes, adminsRes, solicRes, notifRes, elimRes, anuladasRes, anuladasLogRes] = await Promise.all([
       supabase.from("socios").select("*").order("id"),
       supabase.from("pagos").select("*"),
       supabase.from("historial_tipo").select("*"),
@@ -3026,6 +3153,9 @@ function App() {
       supabase.from("notificaciones").select("*").order("fecha", { ascending: false }),
       // Registro de pagos eliminados: la base solo se lo entrega a los administradores (a los socios les devuelve vacío).
       supabase.from("pagos_eliminados").select("*").order("eliminado_en", { ascending: false }),
+      // Meses que el club anuló: los ve cada socio (los suyos) y los administradores. El registro con motivos, solo los administradores.
+      supabase.from("cuotas_anuladas").select("*"),
+      supabase.from("cuotas_anuladas_log").select("*").order("en", { ascending: false }),
     ]);
 
     const sociosMapeados = (sociosRes.data || []).map(mapSocioRow);
@@ -3033,6 +3163,7 @@ function App() {
     (tipoRes.data || []).forEach((r) => { if (porId[r.socio_id]) porId[r.socio_id].historialTipo.push({ tipo: r.tipo, desde: r.desde }); });
     (cambiosRes.data || []).forEach((r) => { if (porId[r.socio_id]) porId[r.socio_id].historialCambios.push({ fecha: r.fecha, campo: r.campo, anterior: r.anterior, nuevo: r.nuevo }); });
     (pagosRes.data || []).forEach((r) => { if (porId[r.socio_id]) porId[r.socio_id].pagos.push({ id: r.id, socioId: r.socio_id, mes: r.mes, anio: r.anio, monto: Number(r.monto), medio: r.medio, fecha: r.fecha, comision: r.comision === null || r.comision === undefined ? null : Number(r.comision), acreditacion: r.acreditacion || null }); });
+    (anuladasRes.data || []).forEach((r) => { if (porId[r.socio_id]) porId[r.socio_id].anuladas.push({ mes: r.mes, anio: r.anio }); });
     Object.values(porId).forEach((s) => { s.historialTipo.sort((a, b) => (a.desde < b.desde ? -1 : 1)); s.historialCambios.sort((a, b) => (a.fecha < b.fecha ? -1 : 1)); });
 
     setSocios(sociosMapeados);
@@ -3052,6 +3183,8 @@ function App() {
     }));
 
     setNotificaciones((notifRes.data || []).map((n) => ({ id: n.id, destinatarios: n.destinatarios, mensaje: n.mensaje, fecha: n.fecha })));
+    setAnulacionesOk(!anuladasRes.error);
+    setAnulaciones((anuladasLogRes.data || []).map((a) => ({ id: a.id, socioId: a.socio_id, mes: a.mes, anio: a.anio, accion: a.accion, motivo: a.motivo, por: a.por_nombre, en: a.en })));
     setPagosEliminados((elimRes.data || []).map((e) => ({ id: e.id, socioId: e.socio_id, mes: e.mes, anio: e.anio, monto: Number(e.monto), medio: e.medio, fecha: e.fecha, motivo: e.motivo, por: e.eliminado_por_nombre, en: e.eliminado_en })));
     setDatosListos(true);
   };
@@ -3063,7 +3196,7 @@ function App() {
   if (!perfil) return (<div style={{ fontFamily: BODY_FONT }}><ToastBar text={toast} /><VincularScreen onVinculado={() => cargarPerfil(session)} onSalir={salir} notify={notify} /></div>);
   if (!datosListos) return <PantallaCarga />;
 
-  const data = { socios, cuotaConfig, adminUsers, solicitudes, notificaciones, pagosEliminados };
+  const data = { socios, cuotaConfig, adminUsers, solicitudes, notificaciones, pagosEliminados, anulaciones, anulacionesOk };
 
   return (
     <div style={{ fontFamily: BODY_FONT }}>

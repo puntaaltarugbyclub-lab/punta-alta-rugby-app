@@ -622,7 +622,7 @@ function SinAcceso({ onExit }) {
 }
 
 /* ---------- ADMIN: Inicio ---------- */
-function AdminDashboard({ socios, onOpenNotif, onCompose, onExit, onGoFinanzas }) {
+function AdminDashboard({ socios, onOpenNotif, onCompose, onExit, onGoFinanzas, onGoSocios }) {
   // Gastos pendientes que ya vencieron o vencen en los próximos 7 días (si Finanzas no está lista, simplemente no se muestra nada).
   const [porVencer, setPorVencer] = useState([]);
   useEffect(() => {
@@ -656,10 +656,10 @@ function AdminDashboard({ socios, onOpenNotif, onCompose, onExit, onGoFinanzas }
   const ultimos = pagosRecientes.slice(0, 5);
 
   const stats = [
-    { label: "Socios activos", value: activos.length, color: COLORS.navy },
-    { label: "Al día", value: conteo["Al día"], color: COLORS.green },
-    { label: "Pendientes", value: conteo["Pendiente"], color: COLORS.amber },
-    { label: "Deudores", value: conteo["Deudor"], color: COLORS.red },
+    { label: "Socios activos", value: activos.length, color: COLORS.navy, filtro: "Todos" },
+    { label: "Al día", value: conteo["Al día"], color: COLORS.green, filtro: "Al día" },
+    { label: "Pendientes", value: conteo["Pendiente"], color: COLORS.amber, filtro: "Pendiente" },
+    { label: "Deudores", value: conteo["Deudor"], color: COLORS.red, filtro: "Deudor" },
   ];
 
   return (
@@ -677,10 +677,11 @@ function AdminDashboard({ socios, onOpenNotif, onCompose, onExit, onGoFinanzas }
       />
       <div className="grid grid-cols-2 gap-3 p-4">
         {stats.map((s) => (
-          <div key={s.label} style={{ background: COLORS.surface, borderLeft: `5px solid ${s.color}`, borderRadius: 12, padding: 14 }}>
+          <button key={s.label} onClick={() => onGoSocios(s.filtro)} style={{ background: COLORS.surface, border: "none", borderLeft: `5px solid ${s.color}`, borderRadius: 12, padding: 14, textAlign: "left", width: "100%", position: "relative" }}>
             <div style={{ fontFamily: DISPLAY_FONT, fontSize: 30, fontWeight: 700, color: COLORS.text, lineHeight: 1 }}>{s.value}</div>
             <div style={{ fontSize: 12.5, color: COLORS.textMuted, marginTop: 4 }}>{s.label}</div>
-          </div>
+            <span style={{ position: "absolute", right: 10, top: 14 }}><ChevronRight size={18} color={COLORS.textMuted} /></span>
+          </button>
         ))}
       </div>
       {porVencer.length > 0 && (
@@ -886,11 +887,20 @@ function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], an
     await onChanged();
   };
 
+  // Si se da de baja al titular de un grupo, el grupo completo queda de baja. Si se da de baja a un integrante, solo esa persona.
+  const esTitularDeGrupo = socio.tipo === "Grupal" && socio.esTitular && !!socio.grupoId;
+  const integrantesActivos = esTitularDeGrupo ? socios.filter((s) => s.grupoId === socio.grupoId && s.id !== socio.id && s.estado === "Activo") : [];
   const confirmarBaja = async () => {
     const hoy = hoyISO();
-    await supabase.from("socios").update({ estado: "Inactivo" }).eq("id", socio.id);
-    await supabase.from("historial_cambios").insert({ socio_id: socio.id, fecha: hoy, campo: "Estado", anterior: "Activo", nuevo: "Inactivo (baja)" });
-    notify(`${socio.nombre} ${socio.apellido} fue dado de baja.`);
+    const ids = [socio.id, ...integrantesActivos.map((s) => s.id)];
+    const { error } = await supabase.from("socios").update({ estado: "Inactivo" }).in("id", ids);
+    if (error) { notify("Error: " + error.message); return; }
+    await supabase.from("historial_cambios").insert([
+      { socio_id: socio.id, fecha: hoy, campo: "Estado", anterior: "Activo", nuevo: "Inactivo (baja)" },
+      ...integrantesActivos.map((s) => ({ socio_id: s.id, fecha: hoy, campo: "Estado", anterior: "Activo", nuevo: "Inactivo (baja del titular)" })),
+    ]);
+    const n = integrantesActivos.length;
+    notify(n === 0 ? `${socio.nombre} ${socio.apellido} fue dado de baja.` : `${socio.nombre} ${socio.apellido} fue dado de baja, junto con ${n === 1 ? "1 integrante" : `${n} integrantes`} de su grupo.`);
     setShowBaja(false);
     await onChanged();
     onBack();
@@ -1164,6 +1174,14 @@ function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], an
       {showBaja && (
         <Modal title="Confirmar baja" onClose={() => setShowBaja(false)}>
           <p style={{ fontSize: 14, color: COLORS.text, marginBottom: 16 }}>¿Confirmás la baja de <b>{socio.nombre} {socio.apellido}</b>? Sus datos no se eliminan, pero dejará de aparecer en el listado de socios activos.</p>
+          {integrantesActivos.length > 0 && (
+            <div style={{ background: COLORS.amberLight, borderRadius: 10, padding: "10px 12px", marginBottom: 16, fontSize: 13, lineHeight: 1.45 }}>
+              Como es el <b>titular del grupo</b>, también se da de baja a sus integrantes: <b>{integrantesActivos.map((s) => `${s.nombre} ${s.apellido}`).join(", ")}</b>.
+            </div>
+          )}
+          {socio.tipo === "Grupal" && !socio.esTitular && (
+            <div style={{ fontSize: 12.5, color: COLORS.textMuted, marginBottom: 16, lineHeight: 1.45 }}>Se da de baja solo a esta persona. El titular y el resto del grupo siguen activos.</div>
+          )}
           <div className="flex gap-3">
             <button onClick={() => setShowBaja(false)} className="w-full" style={{ padding: "12px 0", borderRadius: 10, border: `1px solid ${COLORS.border}`, fontWeight: 600, background: "none" }}>Cancelar</button>
             <button onClick={confirmarBaja} className="w-full" style={{ padding: "12px 0", borderRadius: 10, background: COLORS.red, color: "#fff", fontWeight: 700, border: "none" }}>Confirmar baja</button>
@@ -1178,18 +1196,21 @@ function SocioDetail({ socio, socios, cuotaConfig = {}, pagosEliminados = [], an
 }
 
 /* ---------- ADMIN: Socios ---------- */
-function AdminSocios({ socios, cuotaConfig, pagosEliminados, anulaciones, anulacionesOk, notify, onChanged }) {
+function AdminSocios({ estadoInicial = "Todos", socios, cuotaConfig, pagosEliminados, anulaciones, anulacionesOk, notify, onChanged }) {
   const [selectedId, setSelectedId] = useState(null);
   const [showNew, setShowNew] = useState(false);
   const [showInactivos, setShowInactivos] = useState(false);
   const [query, setQuery] = useState("");
   const [tipoFiltro, setTipoFiltro] = useState("Todos");
+  const [estadoFiltro, setEstadoFiltro] = useState(estadoInicial); // Todos | Al día | Pendiente | Deudor
 
   const selected = socios.find((s) => s.id === selectedId);
   if (selected) return <SocioDetail socio={selected} socios={socios} cuotaConfig={cuotaConfig} pagosEliminados={pagosEliminados} anulaciones={anulaciones} anulacionesOk={anulacionesOk} onBack={() => setSelectedId(null)} notify={notify} onChanged={onChanged} />;
 
+  const etiquetaEstado = { Todos: "activos", "Al día": "al día", Pendiente: "pendientes", Deudor: "deudores" };
   const base = socios.filter((s) => (showInactivos ? s.estado === "Inactivo" : s.estado === "Activo"));
-  const filtrados = base.filter((s) => {
+  const porEstado = showInactivos || estadoFiltro === "Todos" ? base : base.filter((s) => estadoCuota(s, socios).estado === estadoFiltro);
+  const filtrados = porEstado.filter((s) => {
     if (tipoFiltro !== "Todos" && s.tipo !== tipoFiltro) return false;
     if (!query) return true;
     const q = query.toLowerCase();
@@ -1199,12 +1220,21 @@ function AdminSocios({ socios, cuotaConfig, pagosEliminados, anulaciones, anulac
 
   return (
     <div>
-      <TopHeader title="Socios" subtitle={`${base.length} ${showInactivos ? "dados de baja" : "activos"}`} />
+      <TopHeader title="Socios" subtitle={`${porEstado.length} ${showInactivos ? "dados de baja" : etiquetaEstado[estadoFiltro]}`} />
       <div className="p-4 pb-2">
         <div className="flex items-center gap-2" style={{ background: COLORS.surface, borderRadius: 10, padding: "9px 12px" }}>
           <Search size={17} color={COLORS.textMuted} />
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar por nombre, N° o tipo" className="w-full" style={{ fontSize: 14, outline: "none", border: "none" }} />
         </div>
+        {!showInactivos && (
+          <div className="flex gap-2 mt-3" style={{ overflowX: "auto" }}>
+            {[["Todos", "Todos"], ["Al día", "Al día"], ["Pendiente", "Pendientes"], ["Deudor", "Deudores"]].map(([clave, texto]) => (
+              <button key={clave} onClick={() => setEstadoFiltro(clave)} style={{ whiteSpace: "nowrap", fontSize: 12.5, fontWeight: 600, padding: "6px 12px", borderRadius: 999, background: estadoFiltro === clave ? COLORS.navy : COLORS.surface, color: estadoFiltro === clave ? "#fff" : COLORS.text, border: `1px solid ${estadoFiltro === clave ? COLORS.navy : COLORS.border}` }}>
+                {texto}
+              </button>
+            ))}
+          </div>
+        )}
         <div className="flex gap-2 mt-3" style={{ overflowX: "auto" }}>
           {["Todos", "Individual", "Grupal", "Adherente"].map((t) => (
             <button key={t} onClick={() => setTipoFiltro(t)} style={{ whiteSpace: "nowrap", fontSize: 12.5, fontWeight: 600, padding: "6px 13px", borderRadius: 999, background: tipoFiltro === t ? COLORS.navy : COLORS.surface, color: tipoFiltro === t ? "#fff" : COLORS.text, border: `1px solid ${tipoFiltro === t ? COLORS.navy : COLORS.border}` }}>
@@ -2767,19 +2797,23 @@ function CargoModal({ admin, notify, onClose, onChanged }) {
 
 function AdminShell({ data, perfil, notify, onChanged, onExit }) {
   const [tab, setTab] = useState("inicio");
+  const [filtroEstado, setFiltroEstado] = useState("Todos");
   const [showNotif, setShowNotif] = useState(false);
   const [showCompose, setShowCompose] = useState(false);
+  // Las tarjetas del Inicio llevan a Socios ya filtrado; entrar a Socios desde la barra de abajo muestra a todos.
+  const irASocios = (estado) => { setFiltroEstado(estado); setTab("socios"); };
+  const cambiarTab = (k) => { if (k === "socios") setFiltroEstado("Todos"); setTab(k); };
 
   return (
     <div style={{ minHeight: "100vh", background: COLORS.bg, display: "flex", flexDirection: "column", fontFamily: BODY_FONT }}>
       <div style={{ flex: 1 }}>
-        {tab === "inicio" && <AdminDashboard socios={data.socios} onOpenNotif={() => setShowNotif(true)} onCompose={() => setShowCompose(true)} onExit={onExit} onGoFinanzas={() => setTab("finanzas")} />}
-        {tab === "socios" && <AdminSocios socios={data.socios} cuotaConfig={data.cuotaConfig} pagosEliminados={data.pagosEliminados} anulaciones={data.anulaciones} anulacionesOk={data.anulacionesOk} notify={notify} onChanged={onChanged} />}
+        {tab === "inicio" && <AdminDashboard socios={data.socios} onOpenNotif={() => setShowNotif(true)} onCompose={() => setShowCompose(true)} onExit={onExit} onGoFinanzas={() => setTab("finanzas")} onGoSocios={irASocios} />}
+        {tab === "socios" && <AdminSocios estadoInicial={filtroEstado} socios={data.socios} cuotaConfig={data.cuotaConfig} pagosEliminados={data.pagosEliminados} anulaciones={data.anulaciones} anulacionesOk={data.anulacionesOk} notify={notify} onChanged={onChanged} />}
         {tab === "pagos" && <AdminPagos socios={data.socios} pagosEliminados={data.pagosEliminados} notify={notify} onChanged={onChanged} />}
         {tab === "finanzas" && <Finanzas socios={data.socios} soyTesorero={!!perfil.es_tesorero} notify={notify} />}
         {tab === "config" && <AdminConfig cuotaConfig={data.cuotaConfig} socios={data.socios} adminUsers={data.adminUsers} soyTesorero={!!perfil.es_tesorero} notify={notify} onChanged={onChanged} />}
       </div>
-      <BottomNav active={tab} onChange={setTab} items={[
+      <BottomNav active={tab} onChange={cambiarTab} items={[
         { key: "inicio", label: "Inicio", icon: Home },
         { key: "socios", label: "Socios", icon: Users },
         { key: "pagos", label: "Pagos", icon: CreditCard },
